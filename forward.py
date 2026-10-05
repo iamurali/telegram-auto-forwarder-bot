@@ -14,10 +14,14 @@ import hmac
 import html as html_lib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 STATE_FILE = 'state.enc'
 OLD_STATE_FILE = 'last_message_ids.json'
 MAX_CAPTION_LEN = 1024
+MAX_FORWARD_AGE_HOURS = 48
+FETCH_BATCH = 20
+MAX_FETCH = 100
 
 
 def load_dotenv_file():
@@ -164,6 +168,21 @@ def format_message(header: str, msg) -> str:
     return header
 
 
+def _aware_utc(dt):
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _forward_cutoff(now=None):
+    now = now or datetime.now(timezone.utc)
+    return _aware_utc(now) - timedelta(hours=MAX_FORWARD_AGE_HOURS)
+
+
+def _is_within_forward_window(msg, cutoff):
+    return _aware_utc(msg.date) >= cutoff
+
+
 def send_forward(client, recipient, msg, header=None):
     if header is None:
         client.send_message(recipient, msg)
@@ -178,27 +197,71 @@ def send_forward(client, recipient, msg, header=None):
         client.send_message(recipient, formatted, parse_mode='html', link_preview=True)
 
 
+def _fetch_forward_candidates(client, source_chat, last_msg_id, cutoff):
+    """Return (messages to forward, latest message id in chat).
+
+    Stops at last_msg_id or messages older than cutoff. Checkpoint should still
+    advance to the newest message so stale backlog is discarded.
+    """
+    to_forward = []
+    latest_id = None
+    offset_id = 0
+
+    while len(to_forward) < MAX_FETCH:
+        batch = client.get_messages(source_chat, limit=FETCH_BATCH, offset_id=offset_id)
+        if not batch:
+            break
+        if latest_id is None:
+            latest_id = batch[0].id
+
+        hit_boundary = False
+        for msg in batch:
+            if msg.id <= last_msg_id or not _is_within_forward_window(msg, cutoff):
+                hit_boundary = True
+                break
+            to_forward.append(msg)
+
+        if hit_boundary or len(batch) < FETCH_BATCH:
+            break
+        offset_id = batch[-1].id
+
+    return to_forward, latest_id
+
+
 def forward_route(client, route, last_msg_id):
     source_chat = route['source_chat_id']
     recipients = route['recipients']
     name = route['name']
+    cutoff = _forward_cutoff()
 
     print(f"\n--- Route: {name} ---")
     print(f"Last processed message ID: {last_msg_id}")
+    print(f"Forward window: last {MAX_FORWARD_AGE_HOURS} hours")
 
     try:
-        messages = client.get_messages(source_chat, limit=20)
+        new_messages, latest_id = _fetch_forward_candidates(
+            client, source_chat, last_msg_id, cutoff
+        )
     except Exception as e:
         print(f"✗ Failed to fetch messages: {e}")
         return None
 
-    new_messages = [msg for msg in messages if msg.id > last_msg_id]
+    if latest_id is None:
+        print("No messages found")
+        return None
 
-    if not new_messages:
+    if latest_id <= last_msg_id:
         print("No new messages to forward")
         return None
 
-    print(f"Found {len(new_messages)} new message(s)")
+    if not new_messages:
+        print(
+            f"Discarded backlog older than {MAX_FORWARD_AGE_HOURS}h; "
+            f"checkpoint -> {latest_id}"
+        )
+        return latest_id
+
+    print(f"Found {len(new_messages)} message(s) within {MAX_FORWARD_AGE_HOURS}h")
     print(f"Will forward to {len(recipients)} recipient(s)")
 
     header = None
@@ -225,9 +288,8 @@ def forward_route(client, route, last_msg_id):
         except Exception as e:
             print(f"✗ Failed to process message {msg.id}: {e}")
 
-    new_last_id = messages[0].id
-    print(f"Updated last message ID to: {new_last_id}")
-    return new_last_id
+    print(f"Updated last message ID to: {latest_id}")
+    return latest_id
 
 
 def forward_all(api_id, api_hash, routes, session_string):

@@ -7,7 +7,7 @@ Automatically forward messages from one or more Telegram chats/channels to confi
 1. GitHub Actions runs the forwarder on a schedule (every minute by default)
 2. The script connects to Telegram once using your account session via [Telethon](https://github.com/LonamiWebs/Telethon)
 3. For each route in `ROUTES_JSON`, it fetches the latest messages from the source chat
-4. New messages (since the last run for that source) are forwarded to that route's recipients
+4. New messages from the last 48 hours (since the last run for that source) are forwarded to that route's recipients. Older backlog is discarded and the checkpoint still advances.
 5. Encrypted state is saved to GitHub Actions cache between runs (no commits to `main`)
 
 ```mermaid
@@ -24,6 +24,7 @@ flowchart LR
 
 ## Features
 
+- Forwards only the last 48 hours of new messages (stale backlog after a missed run is skipped)
 - Multiple source chats/channels, each with its own recipient list
 - Styled source header on every forwarded message so recipients know which channel it came from
 - Supports text messages and media (photos, videos, documents, etc.)
@@ -183,7 +184,7 @@ curl -X POST \
 | `Duplicate source_chat_id` | Each route needs a unique source |
 | `FloodWaitError` | Slow down the cron schedule |
 | Channel not found | Confirm ID via @userinfobot |
-| Messages re-forwarded after cache miss | Re-run workflow; cache restores from the latest saved entry. If cache expired (~7 days idle), state resets and old messages may re-forward once |
+| Messages re-forwarded after cache miss | Re-run workflow; cache restores from the latest saved entry. If cache expired (~7 days idle), state resets — only messages from the last 48 hours are forwarded |
 
 ## Important Notes
 
